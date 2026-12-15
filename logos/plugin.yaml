@@ -338,6 +338,13 @@ provides:
             type: integer
             description: Maximum articles to ingest. Defaults to 0 (all).
             default: 0
+          article_ids:
+            type: array
+            items:
+              type: string
+            description: Fetch only these articles (e.g. ['R.01.0826']), to fill gaps an earlier
+              run left. Articles already stored are skipped, and the walk's place in the book
+              is not changed.
     - id: logos.ingest_status
       entry: logos.tools.ingest_status:handler
       description: Check ingestion status for one or all Logos books

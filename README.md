@@ -179,6 +179,24 @@ python -m logos.db.migrate status
 python -m logos.db.migrate upgrade
 ```
 
+## When Logos limits requests
+
+Reading a large book is thousands of requests, and Logos answers a long run with
+HTTP 429. `logos.ingest_book` then waits as long as Logos asks (30 seconds,
+doubling, when it does not say) and keeps a gap between requests for the rest of
+the run. After ten minutes of waiting in one run it stops, stores what it has
+read, and returns `walk_status: "rate_limited"`. Run it again later: it carries
+on from the last article it read.
+
+`article_ids` fetches named articles only, for filling gaps. Releases up to
+0.2.1 skipped one article each time an interrupted book was resumed. To find
+them, look for breaks in the article numbering on either side of where each run
+stopped, then:
+
+```text
+logos.ingest_book(resource_id="LLS:FBGNTLEX", article_ids=["R.01.0826"])
+```
+
 ## Permissions, and what they do not mean
 
 | `plugin.yaml` asks for | Why |

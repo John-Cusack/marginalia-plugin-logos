@@ -13,8 +13,9 @@ import json
 import re
 import time
 from bisect import bisect_right
-from collections.abc import AsyncGenerator, AsyncIterable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import quote, urlparse
 from uuid import UUID
 
@@ -40,9 +41,10 @@ from logos.db.queries import (
     save_article_text,
     upsert_ingest_progress,
 )
-from logos.http.client import logos_client
+from logos.http.client import LogosRateLimited, logos_client
 from logos.ingest.chunker import VerseChunker
 from logos.ingest.nodes import build_node_tree
+from logos.ingest.pacing import PacedFetcher
 from logos.ingest.scripture_refs import extract_scripture_refs
 from logos.ingest.toc_walker import TocOffsetIndex, walk_toc
 from logos.lib.context import binds_context
@@ -177,9 +179,57 @@ async def _aiter_list(items: Iterable[str]) -> AsyncGenerator[str, None]:
         yield item
 
 
-async def _fetch_book_data(resource_id: str) -> dict:
+Fetch = Callable[[str], Awaitable[Any]]
+
+
+async def _get(path: str) -> Any:
+    """GET through whichever client this module currently holds."""
+    return await logos_client.get(path)
+
+
+def _article_path(resource_id: str, article_id: str) -> str:
+    return f"/api/app/books/{quote(resource_id)}/articles/{quote(article_id)}"
+
+
+async def _fetch_book_data(resource_id: str, get: Fetch = _get) -> dict:
     """Single book-metadata fetch shared between handler and walker."""
-    return await logos_client.get(f"/api/app/books/{quote(resource_id)}")
+    return await get(f"/api/app/books/{quote(resource_id)}")
+
+
+async def _fetch_article(resource_id: str, article_id: str, get: Fetch = _get) -> dict | None:
+    """One article, retried through transient failures; None when it stays gone.
+
+    A rate limit is not a transient failure and is not retried here: *get* has
+    already waited it out as long as the run allows, so it propagates.
+    """
+    for attempt in range(MAX_RETRIES):
+        try:
+            return await get(_article_path(resource_id, article_id))
+        except LogosRateLimited:
+            raise
+        except Exception as e:
+            if attempt < MAX_RETRIES - 1:
+                delay = RETRY_BASE_DELAY * (2 ** attempt)
+                log(f"Retry {attempt + 1}/{MAX_RETRIES} for article {article_id} "
+                    f"after {delay}s: {e}")
+                await asyncio.sleep(delay)
+            else:
+                log(f"Failed to fetch article {article_id} after "
+                    f"{MAX_RETRIES} attempts: {e}")
+    return None
+
+
+async def _load_toc(resource_id: str, get: Fetch = _get) -> list:
+    """The book's contents, or an empty list when it has none to give."""
+    try:
+        nodes = walk_toc(await get(f"/api/app/books/{quote(resource_id)}/tableofcontents"))
+        log(f"TOC walker produced {len(nodes)} nodes")
+        return nodes
+    except LogosRateLimited:
+        raise
+    except Exception as e:
+        log(f"Failed to fetch/walk TOC: {e}")
+        return []
 
 
 async def _preload_resume_queue(
@@ -322,7 +372,9 @@ def _next_toc_article(toc_ids: list[str], failed_id: str) -> str | None:
     return None
 
 
-async def _first_article(resource_id: str, from_article_id: str | None) -> str | None:
+async def _first_article(
+    resource_id: str, from_article_id: str | None, get: Fetch = _get,
+) -> str | None:
     """Follow ``previousArticleId`` back to the article that has none.
 
     The book root hands back the reader's last-read position, so a walk that
@@ -342,9 +394,10 @@ async def _first_article(resource_id: str, from_article_id: str | None) -> str |
             return current
         seen.add(current)
         try:
-            data = await logos_client.get(
-                f"/api/app/books/{quote(resource_id)}/articles/{quote(current)}"
-            )
+            data = await get(_article_path(resource_id, current))
+        except LogosRateLimited:
+            # Starting here would skip everything before it and report success.
+            raise
         except Exception as e:
             log(f"Rewind stopped at {current}: {e}")
             return current
@@ -356,7 +409,9 @@ async def _first_article(resource_id: str, from_article_id: str | None) -> str |
     return current
 
 
-async def _recover_by_parent(resource_id: str, failed_id: str) -> str | None:
+async def _recover_by_parent(
+    resource_id: str, failed_id: str, get: Fetch = _get,
+) -> str | None:
     """Try trimming the last component of a failed article ID to find a parent.
 
     For example, if 'AB.ALC.COM' returns 403, try 'AB.ALC' which may succeed
@@ -366,13 +421,13 @@ async def _recover_by_parent(resource_id: str, failed_id: str) -> str | None:
     while len(parts) == 2:
         parent_id = parts[0]
         try:
-            art_data = await logos_client.get(
-                f"/api/app/books/{quote(resource_id)}/articles/{quote(parent_id)}"
-            )
+            art_data = await get(_article_path(resource_id, parent_id))
             next_id = art_data.get("nextArticleId")
             if next_id and next_id != failed_id:
                 log(f"Parent probe: {parent_id} → nextArticleId={next_id}")
                 return next_id
+        except LogosRateLimited:
+            raise
         except Exception:
             pass
         parts = parent_id.rsplit(".", 1)
@@ -380,7 +435,10 @@ async def _recover_by_parent(resource_id: str, failed_id: str) -> str | None:
 
 
 async def _recover_by_alpha_scan(
-    resource_id: str, failed_id: str, visited: set[str] | None = None,
+    resource_id: str,
+    failed_id: str,
+    visited: set[str] | None = None,
+    get: Fetch = _get,
 ) -> str | None:
     """Scan forward alphabetically from a failed article's prefix.
 
@@ -439,12 +497,12 @@ async def _recover_by_alpha_scan(
         if visited and candidate in visited:
             continue
         try:
-            art_data = await logos_client.get(
-                f"/api/app/books/{quote(resource_id)}/articles/{quote(candidate)}"
-            )
+            art_data = await get(_article_path(resource_id, candidate))
             log(f"Alpha scan: {candidate} exists → "
                 f"nextArticleId={art_data.get('nextArticleId')}")
             return candidate
+        except LogosRateLimited:
+            raise
         except Exception:
             continue
     return None
@@ -459,6 +517,7 @@ async def _walk_and_checkpoint(
     book_data: dict | None = None,
     batch_queue: asyncio.Queue | None = None,
     sibling: asyncio.Task | None = None,
+    fetcher: PacedFetcher | None = None,
 ) -> dict:
     """Phase 1 walker. The wrapper exists to guarantee the storer-shutdown
     sentinel is emitted on every exit path (clean return, exception,
@@ -466,8 +525,11 @@ async def _walk_and_checkpoint(
     """
     try:
         return await _walk_impl(
-            resource_id, max_articles, book_data, batch_queue, sibling,
+            resource_id, max_articles, book_data, batch_queue, sibling, fetcher,
         )
+    except LogosRateLimited as exc:
+        # Limited before the first article: no progress made, none recorded.
+        return _rate_limited_result(resource_id, exc)
     finally:
         if batch_queue is not None:
             try:
@@ -476,18 +538,88 @@ async def _walk_and_checkpoint(
                 pass
 
 
+def _rate_limited_result(resource_id: str, exc: LogosRateLimited) -> dict:
+    """What a run reports when Logos refused it before it read anything."""
+    return {
+        "resource_id": resource_id,
+        "walk_status": "rate_limited",
+        "chunks_checkpointed": 0,
+        "failed_articles": [],
+        **_rate_limit_advice(exc),
+    }
+
+
+def _rate_limit_advice(exc: LogosRateLimited) -> dict:
+    return {
+        "retry_after_seconds": exc.retry_after,
+        "next_step": (
+            "Logos is limiting requests on this account. Run ingest_book again "
+            "later; it carries on from the last article it read."
+        ),
+    }
+
+
+async def _stage_article(
+    resource_id: str,
+    resource_title: str,
+    article_id: str,
+    art_data: dict,
+    toc_index: TocOffsetIndex | None,
+    chunker: VerseChunker,
+    batch_key: str,
+) -> int | None:
+    """Chunk one fetched article and checkpoint it under *batch_key*.
+
+    Returns how many passages were staged, or None for an article with no
+    readable text.
+    """
+    html_content = art_data.get("article", {}).get("content", "")
+    if not html_content:
+        return None
+    node = toc_index.lookup(html_content) if toc_index else None
+    md, html_bible_refs, page_markers = html_to_markdown_with_refs(html_content)
+    if not md.strip():
+        return None
+
+    text_refs = extract_scripture_refs(md)
+    metadata = {
+        "resource_id": resource_id,
+        "resource_title": resource_title,
+        "article_id": article_id,
+        "title": node.title if node else None,
+        "author": node.author if node else None,
+        "heading_path": node.heading_path if node else None,
+        "scripture_refs": list(dict.fromkeys(html_bible_refs + text_refs)),
+    }
+    drafts = await chunker.chunk(md, metadata)
+    _assign_pages(drafts, page_markers)
+    if drafts:
+        # The drafts' offsets are relative to `md`; keep it so the batch can
+        # rebase them onto the document it becomes.
+        await save_article_text(resource_id, article_id, md)
+        await insert_chunks(
+            resource_id, article_id, batch_key, [d.model_dump() for d in drafts],
+        )
+    return len(drafts)
+
+
 async def _walk_impl(
     resource_id: str,
     max_articles: int = 0,
     book_data: dict | None = None,
     batch_queue: asyncio.Queue | None = None,
     sibling: asyncio.Task | None = None,
+    fetcher: PacedFetcher | None = None,
 ) -> dict:
     """Fetch articles from Logos API, chunk them, and checkpoint to the DB.
 
     If a prior walk was interrupted, resumes from the last checkpointed article.
-    If the walk already completed, returns immediately.
+    If the walk already completed, returns immediately. If Logos limits the run
+    past what *fetcher* will wait out, stops at the last article it read.
     """
+    fetcher = fetcher or PacedFetcher(_get)
+    get = fetcher.get
+
     # Check existing progress
     progress = await get_ingest_progress(resource_id)
     if progress and progress["walk_complete"]:
@@ -504,7 +636,7 @@ async def _walk_impl(
     # 1. Get resource metadata (or use the pre-fetched copy from the handler)
     if book_data is None:
         log(f"Fetching resource metadata for {resource_id}...")
-        data = await logos_client.get(f"/api/app/books/{quote(resource_id)}")
+        data = await _fetch_book_data(resource_id, get)
     else:
         data = book_data
     resource_title = data.get("resourceTitle", resource_id)
@@ -512,46 +644,50 @@ async def _walk_impl(
     log(f"Resource: {resource_title} ({abbreviated})")
 
     # 2. Fetch TOC and build offset index for author/heading lookup
-    toc_index: TocOffsetIndex | None = None
-    toc_nodes: list = []
-    toc_node_count = 0
-    unique_authors: set[str] = set()
-    try:
-        toc_data = await logos_client.get(
-            f"/api/app/books/{quote(resource_id)}/tableofcontents"
-        )
-        toc_nodes = walk_toc(toc_data)
-        toc_index = TocOffsetIndex(toc_nodes)
-        toc_node_count = len(toc_nodes)
-        unique_authors = {n.author for n in toc_nodes if n.author}
-        log(f"TOC walker produced {toc_node_count} nodes")
-    except Exception as e:
-        log(f"Failed to fetch/walk TOC: {e}")
+    toc_nodes = await _load_toc(resource_id, get)
+    toc_index = TocOffsetIndex(toc_nodes) if toc_nodes else None
+    toc_node_count = len(toc_nodes)
+    unique_authors = {n.author for n in toc_nodes if n.author}
 
     # Ordered TOC article IDs: the book's own running order. Used to choose
     # where to start, to recover from a broken chain, and to check afterwards
     # that the walk actually covered the book.
-    toc_article_ids: list[str] = [n.id for n in toc_nodes if n.id] if toc_nodes else []
+    toc_article_ids: list[str] = [n.id for n in toc_nodes if n.id]
 
     # 3. Determine starting point (resume or fresh start)
     resumed_from: str | None = None
     article_index = 0
     preloaded_data: dict | None = None
+    # The chain ended, as opposed to the walk losing it. Both leave no next
+    # article, and only the first means the book is finished.
+    reached_end = False
+    #: The last article actually read. This, never the one that failed, is what
+    #: the checkpoint records: resuming skips past whatever it names.
+    last_read: str | None = None
     if progress:
         # Resume: skip ahead to the article *after* the last checkpointed one
         resumed_from = progress["last_article_id"]
         article_index = progress["last_article_index"]
         log(f"Resuming walk from article index {article_index} "
             f"(after {resumed_from})")
-        # We need to fetch the last checkpointed article to get its nextArticleId
-        try:
-            art_data = await logos_client.get(
-                f"/api/app/books/{quote(resource_id)}/articles/{quote(resumed_from)}"
-            )
-            article_id: str | None = art_data.get("nextArticleId")
-        except Exception as e:
-            log(f"Failed to fetch resume article {resumed_from}: {e}")
-            article_id = None
+        last_read = resumed_from
+        article_id: str | None = None
+        # The last checkpointed article is fetched again for its nextArticleId.
+        resume_data = (
+            await _fetch_article(resource_id, resumed_from, get) if resumed_from else None
+        )
+        if resume_data is None:
+            log(f"Cannot resume: no article to continue from after {resumed_from!r}")
+        elif await get_article_texts(resource_id, [resumed_from]):
+            article_id = resume_data.get("nextArticleId")
+            reached_end = article_id is None
+        else:
+            # Nothing is staged for it. Releases up to 0.2.1 recorded the
+            # article a walk *failed* on, so every interrupted book resumed
+            # one article too far on. Read it now rather than skip it.
+            log(f"{resumed_from} was checkpointed but never stored; reading it")
+            article_id = resumed_from
+            preloaded_data = resume_data
     else:
         # Fresh start. The book root response (already fetched as `data`) has
         # the same shape as an article fetch and carries an article plus its
@@ -576,7 +712,8 @@ async def _walk_impl(
             preloaded_data = data
         else:
             article_id = (
-                await _first_article(resource_id, root_article_id) or root_article_id
+                await _first_article(resource_id, root_article_id, get)
+                or root_article_id
             )
             log(f"Book root points at {root_article_id} (the last-read "
                 f"position); walked back to {article_id} to start from the "
@@ -602,133 +739,90 @@ async def _walk_impl(
     fetch_elapsed = 0.0
     process_elapsed = 0.0
 
-    while article_id:
-        if max_articles > 0 and total_articles >= max_articles:
-            break
+    limited: LogosRateLimited | None = None
+    try:
+        while article_id:
+            if max_articles > 0 and total_articles >= max_articles:
+                break
 
-        # Skip already-visited articles (prevents loops from recovery jumps)
-        if article_id in visited:
-            log(f"Already visited {article_id}, scanning forward...")
-            recovered = await _recover_by_alpha_scan(
-                resource_id, article_id, visited,
-            )
-            if recovered:
-                log(f"Loop at {article_id}, recovered → {recovered}")
-                article_id = recovered
-                continue
-            log(f"Loop at {article_id}, no unvisited articles found")
-            break
-
-        visited.add(article_id)
-
-        # Skip index articles
-        if any(article_id.startswith(p) for p in skip_prefixes):
-            log(f"Skipping index article: {article_id}")
-            try:
-                art_data = await logos_client.get(
-                    f"/api/app/books/{quote(resource_id)}/articles/{quote(article_id)}"
+            # Skip already-visited articles (prevents loops from recovery jumps)
+            if article_id in visited:
+                log(f"Already visited {article_id}, scanning forward...")
+                recovered = await _recover_by_alpha_scan(
+                    resource_id, article_id, visited, get,
                 )
-                article_id = art_data.get("nextArticleId")
-            except Exception:
-                article_id = _next_toc_article(toc_article_ids, article_id)
-            continue
+                if recovered:
+                    log(f"Loop at {article_id}, recovered → {recovered}")
+                    article_id = recovered
+                    continue
+                log(f"Loop at {article_id}, no unvisited articles found")
+                break
 
-        # Fetch article with retry + exponential backoff (or use the root
-        # response we already fetched as the first article).
-        art_data: dict | None = None
-        if preloaded_data is not None:
-            art_data = preloaded_data
-            preloaded_data = None
-        else:
+            visited.add(article_id)
+
+            # Fetch the article, or use the response already in hand (the book
+            # root on a fresh start, the checkpointed article on some resumes).
             fetch_t0 = time.monotonic()
-            for attempt in range(MAX_RETRIES):
-                try:
-                    art_data = await logos_client.get(
-                        f"/api/app/books/{quote(resource_id)}/articles/{quote(article_id)}"
-                    )
-                    break
-                except Exception as e:
-                    if attempt < MAX_RETRIES - 1:
-                        delay = RETRY_BASE_DELAY * (2 ** attempt)
-                        log(f"Retry {attempt + 1}/{MAX_RETRIES} for article {article_id} "
-                            f"after {delay}s: {e}")
-                        await asyncio.sleep(delay)
-                    else:
-                        log(f"Failed to fetch article {article_id} after "
-                            f"{MAX_RETRIES} attempts: {e}")
-                        failed_articles.append(article_id)
+            art_data, preloaded_data = preloaded_data, None
+            if art_data is None:
+                art_data = await _fetch_article(resource_id, article_id, get)
             fetch_elapsed += time.monotonic() - fetch_t0
 
-        if art_data is None:
-            # Strategy 1: exact TOC match (article ID is in the TOC list)
-            recovered = _next_toc_article(toc_article_ids, article_id)
-            if recovered:
-                log(f"Chain broken at {article_id}, recovering via TOC → {recovered}")
-                article_id = recovered
-                continue
-            # Strategy 2: trim last ID component to find a parent article
-            recovered = await _recover_by_parent(resource_id, article_id)
-            if recovered:
-                log(f"Chain broken at {article_id}, recovered via parent → {recovered}")
-                article_id = recovered
-                continue
-            # Strategy 3: scan forward alphabetically from the failed ID
-            recovered = await _recover_by_alpha_scan(resource_id, article_id, visited)
-            if recovered:
-                log(f"Chain broken at {article_id}, recovered via alpha scan → {recovered}")
-                article_id = recovered
-                continue
-            log(f"Cannot continue walk: lost nextArticleId at {article_id} "
-                f"and no recovery available")
-            break
+            # Index articles are followed but not stored.
+            is_index = article_id.startswith(skip_prefixes)
 
-        process_t0 = time.monotonic()
-        article = art_data.get("article", {})
-        html_content = article.get("content", "")
-        next_id = art_data.get("nextArticleId")
+            if art_data is None:
+                if not is_index:
+                    failed_articles.append(article_id)
+                # Strategy 1: exact TOC match (article ID is in the TOC list)
+                recovered = _next_toc_article(toc_article_ids, article_id)
+                if recovered:
+                    log(f"Chain broken at {article_id}, recovering via TOC → {recovered}")
+                    article_id = recovered
+                    continue
+                # Strategy 2: trim last ID component to find a parent article
+                recovered = await _recover_by_parent(resource_id, article_id, get)
+                if recovered:
+                    log(f"Chain broken at {article_id}, recovered via parent → {recovered}")
+                    article_id = recovered
+                    continue
+                # Strategy 3: scan forward alphabetically from the failed ID
+                recovered = await _recover_by_alpha_scan(
+                    resource_id, article_id, visited, get,
+                )
+                if recovered:
+                    log(f"Chain broken at {article_id}, recovered via alpha scan → {recovered}")
+                    article_id = recovered
+                    continue
+                log(f"Cannot continue walk: lost nextArticleId at {article_id} "
+                    f"and no recovery available")
+                break
 
-        if html_content:
-            node = toc_index.lookup(html_content) if toc_index else None
-            md, html_bible_refs, page_markers = html_to_markdown_with_refs(html_content)
+            process_t0 = time.monotonic()
+            next_id = art_data.get("nextArticleId")
 
-            if md.strip():
-                text_refs = extract_scripture_refs(md)
-                all_refs = list(dict.fromkeys(html_bible_refs + text_refs))
+            if is_index:
+                log(f"Skipping index article: {article_id}")
+                staged = None
+            else:
+                staged = await _stage_article(
+                    resource_id, resource_title, article_id, art_data,
+                    toc_index, chunker, f"b{batch_number:04d}",
+                )
 
-                metadata = {
-                    "resource_id": resource_id,
-                    "resource_title": resource_title,
-                    "article_id": article_id,
-                    "title": node.title if node else None,
-                    "author": node.author if node else None,
-                    "heading_path": node.heading_path if node else None,
-                    "scripture_refs": all_refs,
-                }
+            if staged:
+                total_chunks_saved += staged
+                batch_chunk_count += staged
 
-                drafts = await chunker.chunk(md, metadata)
-                _assign_pages(drafts, page_markers)
+                # Roll to next batch when threshold reached
+                if batch_chunk_count >= STORE_BATCH_SIZE:
+                    sealed_key = f"b{batch_number:04d}"
+                    batch_number += 1
+                    batch_chunk_count = 0
+                    if batch_queue is not None:
+                        await _enqueue_or_abort(batch_queue, sealed_key, sibling)
 
-                if drafts:
-                    # Assign batch key based on accumulated passage count
-                    batch_key = f"b{batch_number:04d}"
-                    serialized = [d.model_dump() for d in drafts]
-                    # The drafts' offsets are relative to `md`; keep it so the
-                    # batch can rebase them onto the document it becomes.
-                    await save_article_text(resource_id, article_id, md)
-                    await insert_chunks(resource_id, article_id, batch_key, serialized)
-                    total_chunks_saved += len(drafts)
-                    batch_chunk_count += len(drafts)
-
-                    # Roll to next batch when threshold reached
-                    if batch_chunk_count >= STORE_BATCH_SIZE:
-                        sealed_key = batch_key
-                        batch_number += 1
-                        batch_chunk_count = 0
-                        if batch_queue is not None:
-                            await _enqueue_or_abort(
-                                batch_queue, sealed_key, sibling,
-                            )
-
+            if staged is not None:
                 total_articles += 1
 
                 if total_articles % 20 == 0:
@@ -739,20 +833,29 @@ async def _walk_impl(
                         f"(avg fetch {avg_fetch_ms:.0f}ms, "
                         f"process {avg_proc_ms:.0f}ms)")
 
-        # Checkpoint progress every article
-        await upsert_ingest_progress(
-            resource_id=resource_id,
-            title=resource_title,
-            abbreviated=abbreviated,
-            last_article_id=article_id,
-            index=total_articles,
-            total=total_articles,
-            walk_complete=False,
-            authors=sorted(unique_authors),
-        )
+            # Checkpoint progress every article
+            last_read = article_id
+            await upsert_ingest_progress(
+                resource_id=resource_id,
+                title=resource_title,
+                abbreviated=abbreviated,
+                last_article_id=last_read,
+                index=total_articles,
+                total=total_articles,
+                walk_complete=False,
+                authors=sorted(unique_authors),
+            )
 
-        article_id = next_id
-        process_elapsed += time.monotonic() - process_t0
+            article_id = next_id
+            reached_end = next_id is None
+            process_elapsed += time.monotonic() - process_t0
+    except LogosRateLimited as exc:
+        # Stop where the reading stopped. None of the recovery strategies
+        # apply: the article is there, and probing for its neighbours would
+        # spend more requests and could carry the walk past it.
+        limited = exc
+        log(f"Stopped by the Logos rate limit at {article_id}; "
+            f"last article read was {last_read}")
 
     # If a partial batch is pending at end-of-walk, hand it off so the
     # storer can finish it. The wrapper function emits the None sentinel
@@ -772,9 +875,15 @@ async def _walk_impl(
     # visited article IDs reports every entry missing on a walk that in fact
     # covered the whole book. No overlap at all means the TOC cannot answer
     # this question, not that the walk failed.
-    toc_ids_are_article_ids = any(toc_id in visited for toc_id in toc_article_ids)
+    #
+    # A resumed walk visits only the rest of the book, so what earlier runs
+    # stored counts as covered too.
+    covered = set(visited)
+    if progress and toc_article_ids:
+        covered |= set(await get_article_texts(resource_id, toc_article_ids))
+    toc_ids_are_article_ids = any(toc_id in covered for toc_id in toc_article_ids)
     missed_toc_articles = (
-        [toc_id for toc_id in toc_article_ids if toc_id not in visited]
+        [toc_id for toc_id in toc_article_ids if toc_id not in covered]
         if toc_ids_are_article_ids
         else []
     )
@@ -782,26 +891,30 @@ async def _walk_impl(
         log(f"TOC entries are not article IDs for this book "
             f"(e.g. {toc_article_ids[0]}), so completeness is measured by "
             f"reaching the start and end of the article chain")
-    if missed_toc_articles:
+    if missed_toc_articles and reached_end:
         log(f"Walk reached the end of the chain but {len(missed_toc_articles)} "
             f"of {len(toc_article_ids)} TOC articles were never visited "
             f"(first: {', '.join(missed_toc_articles[:5])})")
 
     # Mark walk complete
     walk_complete = (
-        article_id is None
+        reached_end
         or (max_articles > 0 and total_articles >= max_articles)
-    ) and not missed_toc_articles
-    await upsert_ingest_progress(
-        resource_id=resource_id,
-        title=resource_title,
-        abbreviated=abbreviated,
-        last_article_id=article_id or "",
-        index=total_articles,
-        total=total_articles,
-        walk_complete=walk_complete,
-        authors=sorted(unique_authors),
-    )
+    ) and limited is None and not missed_toc_articles
+    # A walk that read nothing has no place to resume from, and recording one
+    # would make the next run look for it instead of starting at the top.
+    if walk_complete or last_read:
+        await upsert_ingest_progress(
+            resource_id=resource_id,
+            title=resource_title,
+            abbreviated=abbreviated,
+            # A finished book has nothing to resume, so the cursor is cleared.
+            last_article_id="" if walk_complete and reached_end else last_read or "",
+            index=total_articles,
+            total=total_articles,
+            walk_complete=walk_complete,
+            authors=sorted(unique_authors),
+        )
 
     # Per-phase totals — useful for sizing the value of concurrent fetch (k=2).
     # If process << fetch, k=2 saves only the small process portion; the
@@ -820,18 +933,80 @@ async def _walk_impl(
         "resource_title": resource_title,
         "toc_entries": toc_node_count,
         "authors": sorted(unique_authors),
-        "walk_status": "complete" if walk_complete else "partial",
+        "walk_status": (
+            "rate_limited" if limited is not None
+            else "complete" if walk_complete
+            else "partial"
+        ),
         "articles_walked": total_articles,
         "chunks_checkpointed": total_chunks_saved,
         "failed_articles": failed_articles,
         "resumed_from": resumed_from,
+        "last_article_read": last_read,
+        **(_rate_limit_advice(limited) if limited is not None else {}),
         "timing": {
+            "rate_limit_wait_seconds": round(fetcher.waited, 1),
             "fetch_seconds": round(fetch_elapsed, 2),
             "process_seconds": round(process_elapsed, 2),
             "fetch_ms_per_article": round(fetch_ms_avg, 1),
             "process_ms_per_article": round(process_ms_avg, 1),
         },
     }
+
+
+async def _stage_missing_articles(
+    resource_id: str,
+    article_ids: list[str],
+    book_data: dict,
+    fetcher: PacedFetcher,
+) -> dict:
+    """Fetch named articles a walk skipped, leaving the walk's place alone.
+
+    The walk only goes forward, so an article it passed over stays missing
+    however often it is resumed. Articles already staged are left as they are:
+    staging one twice would store its passages twice.
+    """
+    get = fetcher.get
+    wanted = list(dict.fromkeys(article_ids))
+    have = await get_article_texts(resource_id, wanted)
+    result: dict = {
+        "resource_id": resource_id,
+        "resource_title": book_data.get("resourceTitle", resource_id),
+        "walk_status": "articles_added",
+        "articles_added": [],
+        "already_stored": [a for a in wanted if a in have],
+        "empty_articles": [],
+        "failed_articles": [],
+    }
+    missing = [a for a in wanted if a not in have]
+    if not missing:
+        return result
+
+    chunker = VerseChunker()
+    batch_key = _active_batch_key(await _resolve_batch_state(resource_id))
+    try:
+        toc_nodes = await _load_toc(resource_id, get)
+        toc_index = TocOffsetIndex(toc_nodes) if toc_nodes else None
+        for article_id in missing:
+            art_data = await _fetch_article(resource_id, article_id, get)
+            if art_data is None:
+                result["failed_articles"].append(article_id)
+                continue
+            staged = await _stage_article(
+                resource_id, result["resource_title"], article_id, art_data,
+                toc_index, chunker, batch_key,
+            )
+            result["articles_added" if staged else "empty_articles"].append(article_id)
+    except LogosRateLimited as exc:
+        done = {*result["articles_added"], *result["empty_articles"], *result["failed_articles"]}
+        result["walk_status"] = "rate_limited"
+        result["not_reached"] = [a for a in missing if a not in done]
+        result["retry_after_seconds"] = exc.retry_after
+        result["next_step"] = (
+            "Logos is limiting requests on this account. Call ingest_book again "
+            "later with the article_ids listed under not_reached."
+        )
+    return result
 
 
 # ── Phase 2: Store with Adaptive Retry ───────────────────────────────────────
@@ -1272,7 +1447,15 @@ async def _store_resource(
     if not chunks:
         return {"store_status": "nothing_pending", "total_stored": 0, "total_failed": 0}
 
-    articles = await get_ordered_article_texts(resource_id)
+    # Only the articles being stored. The staging tables keep every article the
+    # book ever had, so a book that arrived over several runs used to have its
+    # whole text stored again, with a full outline, each time it was resumed.
+    pending_ids = {row["article_id"] for row in chunks}
+    articles = [
+        (article_id, text)
+        for article_id, text in await get_ordered_article_texts(resource_id)
+        if article_id in pending_ids
+    ]
     if not articles:
         log(f"{resource_id}: chunks staged but no article text; cannot anchor them")
         return {"store_status": "no_article_text", "total_stored": 0,
@@ -1493,7 +1676,9 @@ def _normalize_results(walk_result, store_result) -> tuple[dict, dict]:
     "(e.g. 'https://www.logos.com/product/248390/...'). Two-phase pipeline: "
     "(1) walk the article chain and checkpoint chunks to the plugin DB, "
     "(2) store to corpus with adaptive retry on GPU OOM. "
-    "Resumable — safe to re-run after crashes.",
+    "Resumable — safe to re-run after crashes. Waits when Logos limits "
+    "requests; if it has to stop, walk_status is 'rate_limited' and running it "
+    "again later carries on from the same place.",
     input_schema={
         "type": "object",
         "properties": {
@@ -1512,6 +1697,13 @@ def _normalize_results(walk_result, store_result) -> tuple[dict, dict]:
                 "description": "Maximum articles to ingest. Defaults to 0 (all).",
                 "default": 0,
             },
+            "article_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Fetch only these articles (e.g. ['R.01.0826']), "
+                "to fill gaps an earlier run left. Articles already stored are "
+                "skipped, and the walk's place in the book is not changed.",
+            },
         },
     },
 )
@@ -1520,6 +1712,7 @@ async def handler(
     resource_id: str | None = None,
     url: str | None = None,
     max_articles: int = 0,
+    article_ids: list[str] | None = None,
     ingestion=None,
     **kwargs,
 ) -> dict:
@@ -1529,14 +1722,30 @@ async def handler(
         resource_id = await _resolve_url_to_resource_id(url, http=kwargs.get("http"))
         log(f"Resolved {url} → {resource_id}")
 
-    book_data = await _fetch_book_data(resource_id)
+    # One fetcher for the whole run, so the book lookup, the contents and every
+    # article share one pace and one allowance of waiting.
+    fetcher = PacedFetcher(_get)
+    try:
+        book_data = await _fetch_book_data(resource_id, fetcher.get)
+    except LogosRateLimited as exc:
+        return {
+            **_rate_limited_result(resource_id, exc),
+            "store_status": "not_attempted",
+        }
+
+    async def walk() -> dict:
+        if article_ids:
+            return await _stage_missing_articles(
+                resource_id, article_ids, book_data, fetcher,
+            )
+        return await _walk_and_checkpoint(
+            resource_id, max_articles, book_data=book_data, fetcher=fetcher,
+        )
 
     if ingestion is None:
         # No-storer mode: just walk. Preserves previous behavior for callers
         # that want a checkpoint without committing to corpus.
-        walk_stats = await _walk_and_checkpoint(
-            resource_id, max_articles, book_data=book_data,
-        )
+        walk_stats = await walk()
         return {
             **walk_stats,
             "store_status": "skipped",
@@ -1553,7 +1762,7 @@ async def handler(
     # citation both address a document, so both were unavailable for the
     # entire corpus. Nothing is searchable until the walk finishes now, and the
     # staged chunks survive a crash exactly as before.
-    walk_result = await _walk_and_checkpoint(resource_id, max_articles, book_data)
+    walk_result = await walk()
 
     progress = await get_ingest_progress(resource_id)
     doc_metadata = {
