@@ -6,6 +6,13 @@ release may break things.
 
 ## [Unreleased]
 
+### Changed
+
+- The 18 tools that answer by reading Logos are marked as live lookups. A
+  Research Engine that supports the mark hides them unless
+  `RE_LIVE_LOOKUPS=true`. Library search, tables of contents, sign-in status and
+  every ingestion tool are unaffected.
+
 ### Added
 
 - `logos.ingest_book` waits when Logos answers HTTP 429, honouring

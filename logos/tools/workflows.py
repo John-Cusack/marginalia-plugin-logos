@@ -7,6 +7,7 @@ import json
 from research_engine_sdk import tool
 
 from logos.lib.context import binds_context
+from logos.lib.live import live_lookup
 from logos.http.client import logos_client
 
 
@@ -15,6 +16,7 @@ from logos.http.client import logos_client
     description="List available Logos workflow templates. Returns workflow definitions that can guide research processes.",
     input_schema={"type": "object", "properties": {}},
 )
+@live_lookup
 @binds_context
 async def handler(**kwargs) -> str:
     data = await logos_client.get("/api/app/guides-menu/workflowTemplates")

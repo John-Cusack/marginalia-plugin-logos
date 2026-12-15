@@ -46,6 +46,7 @@ import httpx
 from research_engine_sdk import tool
 
 from logos.lib.context import binds_context
+from logos.lib.live import live_lookup
 from logos.http.client import logos_client
 from logos.lib.logger import log
 
@@ -1347,6 +1348,7 @@ async def _resolve_candidates(
         "required": ["resource_id"],
     },
 )
+@live_lookup
 @binds_context
 async def handler(
     resource_id: str,

@@ -83,6 +83,26 @@ def test_no_tool_handler_is_left_out_of_the_manifest() -> None:
     assert found == declared
 
 
+#: Tools that work when live lookups are off: what you own, what is stored, and
+#: getting a book from the one to the other.
+LOCAL_FIRST_TOOLS = {
+    "logos.library", "logos.toc", "logos.auth_status", "logos.diagnose",
+    "logos.ingest_book", "logos.ingest_status", "logos.ingest_pdf",
+    "logos.search_scholars", "logos.gap_analysis", "logos.record_authority",
+}
+
+
+def test_every_tool_that_answers_from_logos_is_marked() -> None:
+    """Core hides marked tools by default. A new tool must take a side here."""
+    marked = {
+        tool.id for tool in MANIFEST.provides.mcp_tools
+        if getattr(_resolve(tool.entry), "_tool_live_lookup", False)
+    }
+    declared = {tool.id for tool in MANIFEST.provides.mcp_tools}
+    assert declared - marked == LOCAL_FIRST_TOOLS
+    assert len(marked) == 18
+
+
 def test_the_chunker_and_document_type_agree() -> None:
     (chunker,) = MANIFEST.provides.chunkers
     cls = _resolve(chunker.entry)

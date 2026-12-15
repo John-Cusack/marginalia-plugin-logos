@@ -300,7 +300,7 @@ async def test_a_checkpoint_left_by_an_older_release_is_read_not_skipped(world) 
 async def test_a_resumed_book_counts_what_earlier_runs_stored(world) -> None:
     """Every contents entry before the resume point used to count as missed, so
     a book finished over two runs was never reported finished."""
-    api, tables = world
+    api, _ = world
     nodes = [type("Node", (), {"id": a, "author": None})() for a in ORDER]
     api.toc = {"items": []}
     with (
@@ -337,7 +337,7 @@ async def test_a_resumed_book_stores_only_the_new_part(world) -> None:
 
 
 async def test_named_articles_fill_a_gap_without_moving_the_walk(world) -> None:
-    api, tables = world
+    _, tables = world
     ingestion = RecordingIngestionClient()
     await ingest_book.handler(resource_id=RESOURCE, ingestion=ingestion)
     tables.chunks = [c for c in tables.chunks if c["article_id"] != "A.2.1"]
@@ -356,7 +356,7 @@ async def test_named_articles_fill_a_gap_without_moving_the_walk(world) -> None:
 
 
 async def test_gap_filling_reports_what_a_limit_kept_it_from(world) -> None:
-    api, tables = world
+    api, _ = world
     api.refuse_article = "A.2"
 
     result = await ingest_book.handler(
