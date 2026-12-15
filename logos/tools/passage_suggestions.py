@@ -8,6 +8,7 @@ from urllib.parse import quote
 from research_engine_sdk import tool
 
 from logos.lib.context import binds_context
+from logos.lib.live import live_lookup
 from logos.http.client import logos_client
 
 
@@ -25,6 +26,7 @@ from logos.http.client import logos_client
         "required": ["input"],
     },
 )
+@live_lookup
 @binds_context
 async def handler(input: str, **kwargs) -> str:
     data = await logos_client.get(f"/api/app/suggestions/passage?input={quote(input)}")

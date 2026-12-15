@@ -3,10 +3,12 @@
 A [Research Engine](https://github.com/John-Cusack/MarginaliaAI) plugin for
 [Logos Bible Software](https://www.logos.com). It adds:
 
-- **28 MCP tools** over your Logos account: passage text in several
+- **10 MCP tools** for building a local library from your Logos account: search
+  the titles you own, read a book's contents, ingest it, and track progress.
+- **18 live-lookup tools**, off by default: passage text in several
   translations, passage and exegetical guides, word studies, verbatim lexicon
-  entries, cross-references, commentary lookup, full-text and library search,
-  Factbook, notes, and the Logos study assistant.
+  entries, cross-references, commentary lookup, full-text search, Factbook,
+  notes, and the Logos study assistant. See "Live lookups".
 - **A verse-boundary chunker** (`verse_boundary` 5.0) built for commentaries and
   Greek/Hebrew reference works, with token budgets measured per script.
 - **Resumable whole-book ingestion** (`logos.ingest_book`): walks a book's
@@ -106,8 +108,8 @@ research-engine plugin doctor logos
 ```
 
 Then restart `research-engine serve`. The tools appear as `logos.*`, for
-example `logos.auth_status`, `logos.get_entry`, `logos.library` and
-`logos.search`.
+example `logos.auth_status`, `logos.library`, `logos.toc` and
+`logos.ingest_book`.
 
 After `pip install --upgrade marginalia-ai-plugin-logos`, core holds the new
 version until you approve it again, then asks for the migration if the release
@@ -177,6 +179,38 @@ To check or migrate from a shell:
 ```bash
 python -m logos.db.migrate status
 python -m logos.db.migrate upgrade
+```
+
+## Live lookups
+
+Research Engine answers from the books stored on your machine. Eighteen of this
+plugin's tools answer by reading Logos instead, which needs a connection, spends
+your account's request allowance, and cites text your library does not hold. A
+Research Engine that knows about live lookups hides them; older ones list them.
+
+To turn them on, set this in Research Engine's environment or `.env` and restart
+the server:
+
+```bash
+RE_LIVE_LOOKUPS=true
+```
+
+## When Logos limits requests
+
+Reading a large book is thousands of requests, and Logos answers a long run with
+HTTP 429. `logos.ingest_book` then waits as long as Logos asks (30 seconds,
+doubling, when it does not say) and keeps a gap between requests for the rest of
+the run. After ten minutes of waiting in one run it stops, stores what it has
+read, and returns `walk_status: "rate_limited"`. Run it again later: it carries
+on from the last article it read.
+
+`article_ids` fetches named articles only, for filling gaps. Releases up to
+0.2.1 skipped one article each time an interrupted book was resumed. To find
+them, look for breaks in the article numbering on either side of where each run
+stopped, then:
+
+```text
+logos.ingest_book(resource_id="LLS:FBGNTLEX", article_ids=["R.01.0826"])
 ```
 
 ## Permissions, and what they do not mean

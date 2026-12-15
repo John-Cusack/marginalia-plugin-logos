@@ -4,6 +4,38 @@ All notable changes to `marginalia-ai-plugin-logos`. Versions follow
 [PEP 440](https://peps.python.org/pep-0440/); while the version is 0.x, a minor
 release may break things.
 
+## [Unreleased]
+
+### Changed
+
+- The 18 tools that answer by reading Logos are marked as live lookups. A
+  Research Engine that supports the mark hides them unless
+  `RE_LIVE_LOOKUPS=true`. Library search, tables of contents, sign-in status and
+  every ingestion tool are unaffected.
+
+### Added
+
+- `logos.ingest_book` waits when Logos answers HTTP 429, honouring
+  `Retry-After`, and then spaces out its requests. After ten minutes of waiting
+  it stops with `walk_status: "rate_limited"`, keeps what it read, and resumes
+  from there next time. It no longer answers a limit by retrying within seconds
+  or by probing for neighbouring articles.
+- `logos.ingest_book(article_ids=[...])` fetches named articles, to fill gaps.
+
+### Fixed
+
+- Resuming an interrupted book skipped one article. The checkpoint recorded the
+  article that failed, and resuming starts after the one it names. It now
+  records the last article read, and a checkpoint left by an older release is
+  read instead of skipped. **Books that were interrupted under an older release
+  are still missing one article per interruption**; see the README.
+- A book whose resume failed on its first request was marked complete and never
+  resumed.
+- A book finished over several runs was reported incomplete, because only the
+  last run's articles were checked against its table of contents.
+- Each resumed run stored the whole book's text and outline again. It now
+  stores only what it added.
+
 ## [0.2.1] - 2026-09-19
 
 ### Fixed

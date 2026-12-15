@@ -5,6 +5,7 @@ from __future__ import annotations
 from research_engine_sdk import tool
 
 from logos.lib.context import binds_context
+from logos.lib.live import live_lookup
 from logos.http.client import logos_client
 from logos.parsers.sse_buffer import buffer_sse
 
@@ -27,6 +28,7 @@ from logos.parsers.sse_buffer import buffer_sse
         "required": ["message"],
     },
 )
+@live_lookup
 @binds_context
 async def handler(message: str, conversation_id: str | None = None, **kwargs) -> str:
     body: dict = {

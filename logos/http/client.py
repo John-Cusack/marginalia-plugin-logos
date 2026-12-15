@@ -10,6 +10,8 @@ that motivated this change.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -22,6 +24,37 @@ from logos.auth.manager import (
 from logos.auth.playwright_login import profile_seeded
 from logos.lib.constants import BASE_URL
 from logos.lib.logger import log, log_debug
+
+
+class LogosRateLimited(httpx.HTTPStatusError):
+    """Logos answered 429: this account has made too many requests for now.
+
+    Still an ``HTTPStatusError``, so callers that only report failures need no
+    change. Ingestion catches it by name, because the right response to it is
+    to wait, and the right response to any other failure is not.
+    """
+
+    @property
+    def retry_after(self) -> float | None:
+        """Seconds Logos asked us to wait, or None when it did not say."""
+        return _retry_after_seconds(self.response.headers.get("retry-after"))
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header, which may be seconds or an HTTP date."""
+    if not value:
+        return None
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max((when - datetime.now(UTC)).total_seconds(), 0.0)
 
 
 class LogosClient:
@@ -135,6 +168,13 @@ class LogosClient:
                 raise RuntimeError(
                     f"Authentication failed. Run 'logos-login' manually. ({auth_err})"
                 ) from auth_err
+
+        if response.status_code == 429:
+            raise LogosRateLimited(
+                f"Logos is limiting requests (HTTP 429) for {url}",
+                request=response.request,
+                response=response,
+            )
 
         response.raise_for_status()
 

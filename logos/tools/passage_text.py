@@ -8,6 +8,7 @@ import re
 from research_engine_sdk import tool
 
 from logos.lib.context import binds_context
+from logos.lib.live import live_lookup
 from logos.http.client import logos_client
 
 
@@ -93,6 +94,7 @@ def _comparison_body(reference: str, versions: list[str]) -> dict:
         "required": ["reference"],
     },
 )
+@live_lookup
 @binds_context
 async def handler(reference: str, versions: list[str] | None = None, **kwargs) -> str:
     resolved = versions or ["LEB"]

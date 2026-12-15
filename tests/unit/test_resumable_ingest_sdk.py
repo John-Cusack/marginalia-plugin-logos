@@ -80,6 +80,9 @@ class StagingTables:
         return [(a, self.texts[a]) for a in sorted(first_seen, key=first_seen.get)
                 if a in self.texts]
 
+    async def get_article_texts(self, resource_id, article_ids):
+        return {a: self.texts[a] for a in article_ids if a in self.texts}
+
     async def mark_resource_chunks_stored(self, resource_id, document_id):
         pending = [c for c in self.chunks if c["status"] == "pending"]
         for chunk in pending:
@@ -95,7 +98,8 @@ def world():
         for name in (
             "get_ingest_progress", "upsert_ingest_progress", "save_article_text",
             "insert_chunks", "get_max_batch_summary", "get_all_pending_chunks",
-            "get_ordered_article_texts", "mark_resource_chunks_stored",
+            "get_ordered_article_texts", "get_article_texts",
+            "mark_resource_chunks_stored",
         ):
             stack.enter_context(patch.object(ingest_book, name, getattr(tables, name)))
         yield api, tables
